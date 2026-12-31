@@ -15,6 +15,10 @@ namespace BichiPond
     internal static class PondPage
     {
         public const string Host = "pond.local";
+        /// <summary>The host supplies the current monitor list as a page-start script, so the settings panel can
+        /// offer a real "display N" choice; a WebView2 page cannot enumerate monitors itself.</summary>
+        public static Func<string> MonitorScriptProvider;
+
         public static readonly Color Backdrop = Color.FromArgb(0x74, 0x8d, 0x79);
         /// <summary>The panels' paper — also the background of a panel's own small window.</summary>
         public static readonly Color Paper = Color.FromArgb(0xf6, 0xf4, 0xea);
@@ -64,6 +68,13 @@ namespace BichiPond
                     if (safe[i] > 0) inset.Append("d.setProperty('--safe-").Append(side[i]).Append("','").Append(safe[i]).Append("px');");
                 inset.Append("}catch(e){}}if(document.documentElement)s();else document.addEventListener('DOMContentLoaded',s);})();");
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(inset.ToString());
+            }
+            // The same list goes to wallpapers, the interactive window and panels, so the choice made in one
+            // can be shown in all of them. Computed at page creation, after a monitor change has rebuilt hosts.
+            if (MonitorScriptProvider != null)
+            {
+                string monitorScript = MonitorScriptProvider();
+                if (!string.IsNullOrEmpty(monitorScript)) await core.AddScriptToExecuteOnDocumentCreatedAsync(monitorScript);
             }
             string query = mode == null ? "" : "?mode=" + mode;
             if (panel != null) query += (query.Length == 0 ? "?" : "&") + "panel=" + panel;

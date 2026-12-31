@@ -77,8 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var statusItem: NSStatusItem?
   private var refresh: Timer?
   private var screenSignature = ""
-  // "single" = one pond on the menu-bar screen, "multi" = one per screen, "shared" = one across all screens.
+  // "single" = one pond on the menu-bar screen, "selected" = one on the picked display, "multi" = one per
+  // screen, "shared" = one across all screens. A display's deviceKey survives renames and reconnects.
   private var screenMode = UserDefaults.standard.string(forKey: "MoYuScreenMode") ?? "single"
+  private var screenDevice = UserDefaults.standard.string(forKey: "MoYuScreenDevice") ?? ""
   private var rebuildWork: DispatchWorkItem?
   private var userPaused = false
   private var screensAsleep = false
@@ -275,6 +277,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     config.websiteDataStore = .default()
     config.applicationNameForUserAgent = "BichiKoiPond/1.1"
     config.userContentController.add(WeakScriptHandler(self), name: "pond")
+    // Web pages cannot enumerate displays; hand the settings panel the same list the wallpaper uses.
+    let monitors = NSScreen.screens.map { screen -> [String: Any] in
+      ["name": screen.deviceKey, "label": screen.localizedName,
+       "width": Int(screen.frame.width), "height": Int(screen.frame.height),
+       "primary": screen == NSScreen.main]
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: monitors, options: []),
+       let js = String(data: data, encoding: .utf8) {
+      config.userContentController.addUserScript(
+        WKUserScript(source: "window.__pondMonitors=\(js);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
     if dockInset > 0 {
       let source = "document.documentElement.style.setProperty('--dock-inset','\(Int(dockInset))px');"
       config.userContentController.addUserScript(
@@ -302,6 +315,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     switch screenMode {
     case "single":
       if let first = screens.first { targets = [(frame: first.frame, dock: dockInset(for: first))] }
+    case "selected":
+      // A display that is no longer connected falls back to the menu-bar screen, like single mode.
+      if let chosen = screens.first(where: { $0.deviceKey == screenDevice }) ?? screens.first {
+        targets = [(frame: chosen.frame, dock: dockInset(for: chosen))]
+      }
     case "shared":
       if let first = screens.first {
         let union = screens.dropFirst().reduce(first.frame) { $0.union($1.frame) }
@@ -577,9 +595,18 @@ extension AppDelegate: WKScriptMessageHandler {
       if let s = settings["season"] as? String { season = s }
       if let w = settings["weather"] as? String { weather = w }
       if let n = settings["night"] as? Bool { night = n }
-      if let mode = settings["screenMode"] as? String, ["single", "multi", "shared"].contains(mode), mode != screenMode {
+      var screenChanged = false
+      if let mode = settings["screenMode"] as? String, ["single", "selected", "multi", "shared"].contains(mode), mode != screenMode {
         screenMode = mode
         UserDefaults.standard.set(mode, forKey: "MoYuScreenMode")
+        screenChanged = true
+      }
+      if let device = settings["screenDevice"] as? String, device != screenDevice {
+        screenDevice = device
+        UserDefaults.standard.set(device, forKey: "MoYuScreenDevice")
+        if screenMode == "selected" { screenChanged = true }
+      }
+      if screenChanged {
         // Rebuild after the message handler returns: it closes the panes, including the sender.
         DispatchQueue.main.async { [weak self] in self?.rebuildWallpaper() }
       }

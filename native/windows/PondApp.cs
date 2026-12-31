@@ -4,8 +4,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -37,10 +39,12 @@ namespace BichiPond
         private readonly System.Threading.CancellationTokenSource lifetime = new System.Threading.CancellationTokenSource();
         private System.Threading.SynchronizationContext uiContext;
         private string screenSignature = "";
-        // "single" keeps the pond on the primary screen, "multi" gives every screen its own, "shared" spans
-        // the whole virtual desktop with one pond. Stored beside the WebView2 data so the first build after
-        // boot already uses the last choice instead of waiting for a page to save it.
+        // "single" keeps the pond on the primary screen, "selected" on one chosen display, "multi" gives
+        // every screen its own, "shared" spans the whole virtual desktop with one pond. Stored beside the
+        // WebView2 data so the first build after boot already uses the last choice instead of waiting for
+        // a page to save it.
         private string screenMode = LoadScreenMode();
+        private string screenDevice = LoadScreenDevice();
         private string season = "spring";
         private string weather = "sunny";
         private bool night;
@@ -61,6 +65,7 @@ namespace BichiPond
         public PondApp()
         {
             shell = new ShellWatcher(() => Rebuild(1500));
+            PondPage.MonitorScriptProvider = MonitorScript;
             hold.Tick += HoldTick;
             BuildTray();
             watch.Tick += (s, e) =>
@@ -142,10 +147,15 @@ namespace BichiPond
             else
             {
                 var monitors = Native.Monitors();
-                if (screenMode == "single")
+                if (screenMode == "single" || screenMode == "selected")
                 {
                     string primary = Screen.PrimaryScreen?.DeviceName;
-                    var only = monitors.FirstOrDefault(m => m.Item1 == primary) ?? monitors.FirstOrDefault();
+                    // A display that was unplugged (or renamed by Windows) must not leave the desktop bare:
+                    // fall back to the primary screen until the person picks another one in Settings.
+                    string wanted = screenMode == "selected" ? screenDevice : primary;
+                    var only = monitors.FirstOrDefault(m => m.Item1 == wanted)
+                        ?? (screenMode == "selected" ? monitors.FirstOrDefault(m => m.Item1 == primary) : null)
+                        ?? monitors.FirstOrDefault();
                     if (only != null) monitors = new List<Tuple<string, Rectangle, Rectangle>> { only };
                 }
                 targets.AddRange(monitors);
@@ -268,12 +278,17 @@ namespace BichiPond
             if (n.Success) night = n.Groups[1].Value == "true";
             var s = Regex.Match(json, "\"soundOn\":(true|false)");
             if (s.Success) soundOn = s.Groups[1].Value == "true";
-            var mode = Regex.Match(json, "\"screenMode\":\"(single|multi|shared)\"");
-            if (mode.Success && mode.Groups[1].Value != screenMode)
+            var mode = Regex.Match(json, "\"screenMode\":\"(single|selected|multi|shared)\"");
+            // The device name contains backslashes, so read it from the page's JSON rather than a naive regex.
+            string picked = mode.Success && mode.Groups[1].Value == "selected" ? JsonStringField(json, "screenDevice") : null;
+            bool changed = mode.Success && mode.Groups[1].Value != screenMode;
+            bool deviceChanged = picked != null && picked != screenDevice;
+            if (changed || deviceChanged)
             {
-                screenMode = mode.Groups[1].Value;
-                SaveScreenMode(screenMode);
-                Note($"screen mode: {screenMode}");
+                if (mode.Success) screenMode = mode.Groups[1].Value;
+                if (picked != null) screenDevice = picked;
+                SaveScreenMode(screenMode, screenDevice);
+                Note($"screen mode: {screenMode}{(screenMode == "selected" ? " " + screenDevice : "")}");
                 // Leave the WebView2 message callback before its own window is closed by the rebuild.
                 Rebuild(150);
             }
@@ -340,25 +355,88 @@ namespace BichiPond
         private static string ScreenModeFile => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BichiPond", "screen-mode.txt");
 
-        private static string LoadScreenMode()
+        // Two lines: the mode, then the picked display's DeviceName. A file written by an older build
+        // still holds only the mode and is read as before.
+        private static string[] ReadScreenModeFile()
         {
-            try
-            {
-                string saved = File.ReadAllText(ScreenModeFile).Trim();
-                if (saved == "single" || saved == "multi" || saved == "shared") return saved;
-            }
-            catch (Exception) { }
-            return "single";
+            try { return File.ReadAllLines(ScreenModeFile); }
+            catch (Exception) { return new string[0]; }
         }
 
-        private static void SaveScreenMode(string mode)
+        private static string LoadScreenMode()
+        {
+            var lines = ReadScreenModeFile();
+            string saved = lines.Length > 0 ? lines[0].Trim() : "";
+            return saved == "single" || saved == "selected" || saved == "multi" || saved == "shared" ? saved : "single";
+        }
+
+        private static string LoadScreenDevice()
+        {
+            var lines = ReadScreenModeFile();
+            return lines.Length > 1 ? lines[1].Trim() : "";
+        }
+
+        private static void SaveScreenMode(string mode, string device)
         {
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(ScreenModeFile));
-                File.WriteAllText(ScreenModeFile, mode);
+                File.WriteAllText(ScreenModeFile, mode + Environment.NewLine + (device ?? ""));
             }
             catch (Exception) { }
+        }
+
+        /// <summary>Read one JSON string field, decoding the escapes JSON.stringify puts into a device name.</summary>
+        private static string JsonStringField(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\":\"((?:\\\\.|[^\"\\\\])*)\"");
+            if (!m.Success) return null;
+            string text = m.Groups[1].Value;
+            var sb = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c != '\\' || i + 1 >= text.Length) { sb.Append(c); continue; }
+                char n = text[++i];
+                switch (n)
+                {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'u':
+                        if (i + 4 < text.Length && ushort.TryParse(text.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort code))
+                        { sb.Append((char)code); i += 4; }
+                        break;
+                    default: sb.Append(n); break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>window.__pondMonitors, injected into every page so the settings panel can name the displays.</summary>
+        private static string MonitorScript()
+        {
+            var monitors = Native.Monitors();
+            string primary = Screen.PrimaryScreen?.DeviceName;
+            var sb = new StringBuilder("(()=>{window.__pondMonitors=[");
+            for (int i = 0; i < monitors.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var m = monitors[i];
+                sb.Append("{\"name\":").Append(PondPage.JsString(m.Item1))
+                  .Append(",\"label\":").Append(PondPage.JsString(Native.FriendlyName(m.Item1)))
+                  .Append(",\"width\":").Append(m.Item2.Width)
+                  .Append(",\"height\":").Append(m.Item2.Height)
+                  .Append(",\"primary\":").Append(m.Item1 == primary ? "true" : "false")
+                  .Append('}');
+            }
+            return sb.Append("];})();").ToString();
         }
 
         private static bool IsShell(IntPtr hwnd)
